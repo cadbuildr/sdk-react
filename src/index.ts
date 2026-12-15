@@ -23,6 +23,22 @@ export { MeshGroup } from "./MeshGroup";
 export type { MeshGroupProps } from "./MeshGroup";
 
 export { useCadbuildrRender } from "./useCadbuildrRender";
+
+// Tiered rendering (cadbuildr/monorepo#2178).
+export {
+  countDagNodes,
+  DEFAULT_BROWSER_TIMEOUT_MS,
+  DEFAULT_HEAVY_NODE_THRESHOLD,
+  resolveMesh,
+} from "./renderPipeline";
+export type { RenderDeps, RenderOutcome, RenderPhase, RenderRequest, RenderStrategy, RenderTier } from "./renderPipeline";
+export { fetchArtifactMesh, loadArtifactManifest, paramsMatch, pickArtifactEntry } from "./artifactManifest";
+export type { ArtifactEntry, ArtifactFile, ArtifactManifest } from "./artifactManifest";
+export { createBrowserKernel } from "./browserKernel";
+export type { BrowserBuildResult, BrowserKernel, BrowserKernelUrls } from "./browserKernel";
+export { fetchKernelInfo } from "./kernelInfo";
+export type { KernelInfo } from "./kernelInfo";
+export { meshCacheKey } from "./meshCacheKey";
 export type {
   PartInstancePayload,
   RenderStatus,

@@ -27,6 +27,26 @@ It builds on top of [`@cadbuildr/cad-kernel-r3f`](https://github.com/cadbuildr/c
 (STL rendering) and the hosted CADbuildr kernel-api at
 `https://kernel-api.cadbuildr.com` (or your own deployment).
 
+## Where meshes come from
+
+Since 0.6, `CadbuildrViewer` gets each mesh from the fastest source that has it:
+
+1. **Pre-built artifact.** Pass `artifactManifest` (the project's published
+   `cadbuildr/manifest.json`, absolute or page-relative) and the default
+   configuration shows from a static file before any DAG or kernel loads.
+2. **Shared cache.** The SDK hashes the DAG and asks kernel-api for that key
+   with a plain `GET /v1/meshes/<key>`.
+3. **The visitor's browser.** On a miss, the mesh is built in a Web Worker
+   with the same kernel build kernel-api runs (about 5 MB, downloaded once and
+   cached by the browser). Parameter changes rebuild only the parts that changed.
+4. **kernel-api compute.** Only for very large assemblies, when the browser
+   cannot build, or with `renderStrategy="server"`.
+
+Public projects need no key. `onRender` reports which source served the mesh
+(`tier`), the `cacheKey`, `timings` and any `fallbackReason`. Provider options:
+`renderStrategy`, `browserKernel` (`false` disables browser builds),
+`heavyNodeThreshold`, `browserTimeoutMs`.
+
 ## Install
 
 ```sh
@@ -40,18 +60,17 @@ import { CadbuildrProvider, CadbuildrViewer } from "@cadbuildr/sdk-react";
 
 export function App() {
   return (
-    <CadbuildrProvider
-      baseUrl="https://kernel-api.cadbuildr.com"
-      sessionToken={import.meta.env.VITE_CADBUILDR_SESSION_TOKEN}
-      projectKey="my-project"
-    >
-      <CadbuildrViewer dag={myDag} />
+    <CadbuildrProvider>
+      <CadbuildrViewer
+        artifactManifest="./cadbuildr/manifest.json"
+        dag={myDag}
+      />
     </CadbuildrProvider>
   );
 }
 ```
 
-Session tokens are short-lived `cbv1.*` JWTs minted by the CADbuildr hub from
+For a higher render quota, pass `sessionToken` (or `keyId`). Session tokens are short-lived `cbv1.*` JWTs minted by the CADbuildr hub from
 a partner SDK key (`cbsdk_*`). See the hub's `/api/v1/sdk/session-tokens`
 endpoint and the `Settings → SDK partner keys` admin UI.
 

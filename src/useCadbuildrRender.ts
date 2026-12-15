@@ -4,29 +4,17 @@ import React from "react";
 
 import type { KernelDag } from "@cadbuildr/cad-kernel-r3f";
 
+import { loadArtifactManifest, pickArtifactEntry, type ArtifactManifest } from "./artifactManifest";
 import { useCadbuildrContext } from "./context";
+import {
+  resolveMesh,
+  type RenderOutcome,
+  type RenderPhase,
+  type RenderStrategy,
+  type RenderTier,
+} from "./renderPipeline";
 
 export type RenderStatus = "idle" | "loading" | "ready" | "error";
-
-// The hosted kernel-api runs on autoscaling infra that can scale to zero; the
-// first request after an idle period cold-starts (boot + lazy WASM load) and may
-// 504 at the gateway. A single warm retry transparently rides over that — the
-// second attempt hits the now-warm instance.
-const MAX_RENDER_ATTEMPTS = 2;
-const RENDER_RETRY_DELAY_MS = 1500;
-
-const delay = (ms: number, signal: AbortSignal): Promise<void> =>
-  new Promise((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(t);
-        reject(new DOMException("Aborted", "AbortError"));
-      },
-      { once: true },
-    );
-  });
 
 export interface ViewerMeshEntry {
   type: "mesh";
@@ -57,100 +45,178 @@ export interface UseCadbuildrRenderResult {
   meshPayload: SerializedMeshPayload | null;
   status: RenderStatus;
   error: Error | null;
+  /** kernel-api request id, set when the mesh came from server compute. */
   requestId: string | undefined;
+  /** Which tier produced `meshPayload`: artifact, cache, browser or server. */
+  tier: RenderTier | undefined;
+  /** What the in-flight render is doing (for progress UI); undefined when idle. */
+  phase: RenderPhase | undefined;
+  /** Shared mesh cache key of the current DAG, when known. */
+  cacheKey: string | undefined;
+  /** Increments on every new mesh (use it to re-frame the camera). */
+  renderId: number;
+  /** Timings of the last render; `fallbackReason` says why a lower tier ran. */
+  timings: RenderOutcome["timings"] | undefined;
+  fallbackReason: string | undefined;
 }
 
 export interface UseCadbuildrRenderArgs {
   dag: KernelDag | null;
+  /**
+   * Tier 1: the project's pre-built artifact manifest (URL or object), e.g.
+   * `https://<owner>--<name>.cadbuildr.io/cadbuildr/manifest.json`. Its mesh
+   * shows before any DAG exists, and whenever the DAG matches the entry.
+   */
+  artifactManifest?: string | ArtifactManifest | null;
+  /** Manifest entry id (default: the manifest's `default`, else its first entry). */
+  artifactEntry?: string;
+  /** Current parameter values: matched against the entry's build params when it carries no cache key. */
+  params?: Record<string, unknown>;
+  /** Overrides the provider's `renderStrategy`. */
+  strategy?: RenderStrategy;
 }
 
 /**
- * Headless mesh fetcher: posts the DAG to kernel-api, returns the JSON mesh
- * payload (per-instance colors). Used internally by `<CadbuildrViewer>`; also
- * exposed as the SDK's "escape hatch" for partners who want to drive their own
- * three.js scene.
+ * Headless mesh resolver behind `<CadbuildrViewer>`, also exported for
+ * partners who drive their own three.js scene. Tries, fastest first: the
+ * pre-built artifact, the shared kernel-api cache, a build in the browser,
+ * then kernel-api compute (cadbuildr/monorepo#2178).
  */
-export function useCadbuildrRender({ dag }: UseCadbuildrRenderArgs): UseCadbuildrRenderResult {
-  const { baseUrl, sessionToken, fetchImpl, runKernelExclusive } = useCadbuildrContext();
-  const [meshPayload, setMeshPayload] = React.useState<SerializedMeshPayload | null>(null);
-  const [status, setStatus] = React.useState<RenderStatus>("idle");
-  const [error, setError] = React.useState<Error | null>(null);
-  const [requestId, setRequestId] = React.useState<string | undefined>(undefined);
+export function useCadbuildrRender({
+  dag,
+  artifactManifest,
+  artifactEntry,
+  params,
+  strategy,
+}: UseCadbuildrRenderArgs): UseCadbuildrRenderResult {
+  const ctx = useCadbuildrContext();
+  const { fetchImpl, runKernelExclusive, renderDeps, renderStrategy, heavyNodeThreshold, browserTimeoutMs } = ctx;
+  const [state, setState] = React.useState<Omit<UseCadbuildrRenderResult, "phase">>({
+    meshPayload: null,
+    status: "idle",
+    error: null,
+    requestId: undefined,
+    tier: undefined,
+    cacheKey: undefined,
+    renderId: 0,
+    timings: undefined,
+    fallbackReason: undefined,
+  });
+  const [phase, setPhase] = React.useState<RenderPhase | undefined>(undefined);
+
+  // Tier 1 manifest, loaded once per source.
+  const [manifest, setManifest] = React.useState<ArtifactManifest | null>(
+    artifactManifest && typeof artifactManifest === "object" ? artifactManifest : null,
+  );
+  const [manifestSettled, setManifestSettled] = React.useState<boolean>(typeof artifactManifest !== "string");
+  React.useEffect(() => {
+    if (!artifactManifest) {
+      setManifest(null);
+      setManifestSettled(true);
+      return;
+    }
+    if (typeof artifactManifest === "object") {
+      setManifest(artifactManifest);
+      setManifestSettled(true);
+      return;
+    }
+    const controller = new AbortController();
+    setManifestSettled(false);
+    loadArtifactManifest(artifactManifest, fetchImpl, controller.signal).then(
+      (m) => {
+        setManifest(m);
+        setManifestSettled(true);
+      },
+      () => {
+        // No artifact: the other tiers still render.
+        if (controller.signal.aborted) return;
+        setManifest(null);
+        setManifestSettled(true);
+      },
+    );
+    return () => controller.abort();
+  }, [artifactManifest, fetchImpl]);
+
+  const effectiveStrategy = strategy ?? renderStrategy;
+  const entry = React.useMemo(
+    () => (manifest ? pickArtifactEntry(manifest, artifactEntry) : null),
+    [manifest, artifactEntry],
+  );
+  // Params by value, so a fresh-but-equal object doesn't re-render.
+  const paramsKey = params ? JSON.stringify(params) : "";
+  const stableParams = React.useMemo(() => params, [paramsKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   React.useEffect(() => {
-    if (!dag) {
-      setMeshPayload(null);
-      setStatus("idle");
-      setError(null);
-      setRequestId(undefined);
+    if (!manifestSettled) return;
+    if (!dag && !entry) {
+      setState((s) => ({ ...s, meshPayload: null, status: "idle", error: null, requestId: undefined, tier: undefined }));
+      setPhase(undefined);
       return;
     }
     let cancelled = false;
     const controller = new AbortController();
-    setStatus("loading");
-    setError(null);
-    void runKernelExclusive(async () => {
-      const base = (baseUrl ?? "https://kernel-api.cadbuildr.com").replace(/\/$/, "");
-      const url = `${base}/v1/kernels/replicad/render`;
-      const headers: Record<string, string> = { "content-type": "application/json" };
-      if (sessionToken) {
-        headers["authorization"] = `Bearer ${sessionToken}`;
-      }
-      const requestBody = JSON.stringify({ dag, format: "json", kernel: "replicad" });
-
-      for (let attempt = 1; attempt <= MAX_RENDER_ATTEMPTS; attempt++) {
-        const lastAttempt = attempt === MAX_RENDER_ATTEMPTS;
-        try {
-          const response = await fetchImpl(url, {
-            method: "POST",
-            headers,
-            body: requestBody,
-            signal: controller.signal,
-          });
-          const reqId = response.headers.get("x-request-id") ?? undefined;
-          if (!response.ok) {
-            const text = await response.text().catch(() => "");
-            // 5xx / 408 are transient (cold start, gateway timeout) — retry once.
-            if (!lastAttempt && (response.status >= 500 || response.status === 408)) {
-              await delay(RENDER_RETRY_DELAY_MS, controller.signal);
-              if (cancelled) return;
-              continue;
-            }
-            throw new Error(
-              `kernel-api render failed (${response.status}): ${text.slice(0, 200)}`,
-            );
-          }
-          const body = (await response.json()) as { format?: string; mesh?: SerializedMeshPayload };
-          if (cancelled) return;
-          if (body.format !== "json" || !body.mesh) {
-            throw new Error("kernel-api response is missing the JSON mesh payload.");
-          }
-          setMeshPayload(body.mesh);
-          setRequestId(reqId);
-          setStatus("ready");
-          return;
-        } catch (cause) {
-          if (cancelled || (cause instanceof Error && cause.name === "AbortError")) return;
-          // A bare fetch rejection (TypeError: "Failed to fetch") is a network /
-          // connection-drop error — also transient; retry once.
-          if (!lastAttempt && cause instanceof TypeError) {
-            await delay(RENDER_RETRY_DELAY_MS, controller.signal).catch(() => {});
-            if (cancelled) return;
-            continue;
-          }
-          const err = cause instanceof Error ? cause : new Error(String(cause));
-          setMeshPayload(null);
-          setError(err);
-          setStatus("error");
+    setState((s) => ({ ...s, status: "loading", error: null }));
+    const run = () =>
+      resolveMesh(
+        {
+          dag,
+          artifact: entry,
+          params: stableParams,
+          strategy: effectiveStrategy,
+          heavyNodeThreshold,
+          browserTimeoutMs,
+          signal: controller.signal,
+          onPhase: (p) => {
+            if (!cancelled) setPhase(p);
+          },
+        },
+        renderDeps,
+      );
+    // Server compute keeps the provider-wide queue (single-worker kernel-api);
+    // the other tiers don't need it.
+    const exec = effectiveStrategy === "server" ? runKernelExclusive(run) : run();
+    exec.then(
+      (outcome) => {
+        if (cancelled) return;
+        setPhase(undefined);
+        if (!outcome) {
+          setState((s) => ({ ...s, meshPayload: null, status: "idle" }));
           return;
         }
-      }
-    });
+        setState((s) => ({
+          meshPayload: outcome.mesh,
+          status: "ready",
+          error: null,
+          requestId: outcome.requestId,
+          tier: outcome.tier,
+          cacheKey: outcome.cacheKey,
+          renderId: s.renderId + 1,
+          timings: outcome.timings,
+          fallbackReason: outcome.fallbackReason,
+        }));
+      },
+      (cause: unknown) => {
+        if (cancelled || (cause instanceof Error && cause.name === "AbortError")) return;
+        setPhase(undefined);
+        const err = cause instanceof Error ? cause : new Error(String(cause));
+        setState((s) => ({ ...s, meshPayload: null, status: "error", error: err }));
+      },
+    );
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [dag, baseUrl, sessionToken, fetchImpl, runKernelExclusive]);
+  }, [
+    dag,
+    entry,
+    stableParams,
+    manifestSettled,
+    effectiveStrategy,
+    heavyNodeThreshold,
+    browserTimeoutMs,
+    renderDeps,
+    runKernelExclusive,
+  ]);
 
-  return { meshPayload, status, error, requestId };
+  return { ...state, phase };
 }

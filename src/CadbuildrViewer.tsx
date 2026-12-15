@@ -2,7 +2,8 @@
 
 import React from "react";
 import { Canvas, useThree } from "@react-three/fiber";
-import { Bounds, OrbitControls } from "@react-three/drei";
+import { Bounds, OrbitControls, useBounds } from "@react-three/drei";
+import * as THREE from "three";
 
 import type { KernelDag } from "@cadbuildr/cad-kernel-r3f";
 
@@ -12,7 +13,17 @@ import type { ParameterValueMap } from "./CadbuildrParameterForm";
 import { MeshGroup } from "./MeshGroup";
 import { buildPartsTree, collectNodeIdsByName } from "./partsTree";
 import { substituteParameterInputs } from "./parameterSubstitution";
+import type { ArtifactManifest } from "./artifactManifest";
+import type { RenderPhase, RenderStrategy, RenderTier } from "./renderPipeline";
 import { useCadbuildrRender, type RenderStatus } from "./useCadbuildrRender";
+
+const PHASE_LABELS: Record<RenderPhase, string> = {
+  artifact: "Loading model…",
+  "cache-lookup": "Loading model…",
+  "kernel-download": "Loading the CAD kernel…",
+  "browser-build": "Building in your browser…",
+  server: "Building on the server…",
+};
 
 const DEFAULT_BG = "#0e131c";
 const DEFAULT_HEMI_GROUND = "#2a2110";
@@ -20,6 +31,39 @@ const DEFAULT_GRID_MAJOR = "#3a4252";
 const DEFAULT_GRID_MINOR = "#272d39";
 const DEFAULT_SCENE_POSITION: [number, number, number] = [0, 0, 0];
 const DEFAULT_CAD_Z_UP_TO_Y_UP: [number, number, number] = [-Math.PI / 2, 0, 0];
+
+/**
+ * Inside `<Bounds>`: frame the model from `direction` (the configured camera
+ * position, read as a view direction) around the model's own centre. Bounds
+ * fits along the camera's current direction to the centre, so without this a
+ * model taller than the default camera height is framed from under the floor.
+ * A passive effect: Bounds' group ref is attached by then (it is not yet in a
+ * child's layout effect). The camera is placed directly, so every later
+ * `observe` refit keeps this direction.
+ */
+function FitFromDirection({ direction }: { direction: [number, number, number] }): null {
+  const bounds = useBounds();
+  const camera = useThree((state) => state.camera);
+  const controls = useThree((state) => state.controls) as unknown as {
+    target: THREE.Vector3;
+    update: () => void;
+  } | null;
+  React.useEffect(() => {
+    const { box, center, distance } = bounds.refresh().getSize();
+    if (box.isEmpty() || !(distance > 0)) return;
+    const dir = new THREE.Vector3(...direction);
+    if (dir.lengthSq() === 0) dir.set(1, 1, 1);
+    camera.position.copy(center).addScaledVector(dir.normalize(), distance);
+    camera.lookAt(center);
+    if (controls?.target) {
+      controls.target.copy(center);
+      controls.update();
+    }
+    bounds.refresh().reset();
+    // Once per mount: the parent remounts <Bounds> on every new mesh.
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return null;
+}
 
 /**
  * Imperatively re-aim the camera whenever the `position`/`target` *values*
@@ -63,6 +107,16 @@ export interface CadbuildrViewerProps {
   dagTemplate?: KernelDag | null;
   /** Parameter values applied to `dagTemplate`. Ignored when `dag` is set. */
   parameters?: ParameterValueMap;
+  /**
+   * The project's pre-built artifact manifest (URL or object), Tier 1 of
+   * cadbuildr/monorepo#2178. Shown immediately, before any DAG exists, and
+   * reused whenever the parameters match the published defaults.
+   */
+  artifactManifest?: string | ArtifactManifest | null;
+  /** Manifest entry to show (default: the manifest's `default` entry). */
+  artifactEntry?: string;
+  /** Overrides the provider's `renderStrategy` for this viewer. */
+  renderStrategy?: RenderStrategy;
   /** Three.js camera position (default `[220, 140, 220]`). */
   cameraPosition?: [number, number, number];
   /** Field of view in degrees (default `42`). */
@@ -107,10 +161,17 @@ export interface CadbuildrViewerProps {
    * with the internal render-in-flight state.
    */
   loading?: boolean;
-  /** Caption under the loading wheel (e.g. `"Rendering…"`). */
+  /** Caption under the loading wheel. Default: what the render is doing ("Building in your browser…"). */
   loadingLabel?: string;
-  /** Notified when a render finishes successfully. */
-  onRender?: (meta: { status: RenderStatus; requestId: string | undefined }) => void;
+  /** Notified when a render finishes successfully. `tier` says where the mesh came from. */
+  onRender?: (meta: {
+    status: RenderStatus;
+    requestId: string | undefined;
+    tier?: RenderTier;
+    cacheKey?: string;
+    timings?: { totalMs: number; kernelInitMs?: number; compileMs?: number };
+    fallbackReason?: string;
+  }) => void;
   /** Notified on render errors. */
   onError?: (error: Error) => void;
   /** Override the inner mesh group's position. */
@@ -123,6 +184,9 @@ export function CadbuildrViewer({
   dag,
   dagTemplate,
   parameters,
+  artifactManifest,
+  artifactEntry,
+  renderStrategy,
   cameraPosition = [220, 140, 220],
   fov = 42,
   background = DEFAULT_BG,
@@ -150,7 +214,16 @@ export function CadbuildrViewer({
     return null;
   }, [dag, dagTemplate, parameters]);
 
-  const { meshPayload, status, error, requestId } = useCadbuildrRender({ dag: resolvedDag });
+  const render = useCadbuildrRender({
+    dag: resolvedDag,
+    artifactManifest,
+    artifactEntry,
+    params: dag ? undefined : parameters,
+    strategy: renderStrategy,
+  });
+  const { meshPayload, status, error, requestId, renderId, phase } = render;
+  const renderRef = React.useRef(render);
+  renderRef.current = render;
 
   const onRenderRef = React.useRef(onRender);
   const onErrorRef = React.useRef(onError);
@@ -191,11 +264,20 @@ export function CadbuildrViewer({
 
   // Identity of the geometry on screen: a new render or a change in what is
   // hidden means the previous framing no longer applies.
-  const fitKey = `${requestId ?? "none"}|${[...hidden].sort().join(",")}`;
+  const fitKey = `${renderId}|${[...hidden].sort().join(",")}`;
 
   React.useEffect(() => {
-    if (status === "ready") onRenderRef.current?.({ status, requestId });
-  }, [status, requestId]);
+    if (status !== "ready") return;
+    const r = renderRef.current;
+    onRenderRef.current?.({
+      status,
+      requestId,
+      tier: r.tier,
+      cacheKey: r.cacheKey,
+      timings: r.timings,
+      fallbackReason: r.fallbackReason,
+    });
+  }, [status, requestId, renderId]);
 
   React.useEffect(() => {
     if (status === "error" && error) onErrorRef.current?.(error);
@@ -206,7 +288,7 @@ export function CadbuildrViewer({
   // remounts it — remounting would drop the WebGL context.
   return (
     <div style={{ position: "relative", width: "100%", height: "100%" }}>
-      <Canvas camera={{ position: cameraPosition, fov }}>
+      <Canvas camera={{ position: cameraPosition, fov, near: 1, far: 50_000 }}>
         <color attach="background" args={[background]} />
         <ambientLight intensity={0.85} />
         <hemisphereLight intensity={0.32} color="#f4e8dc" groundColor={DEFAULT_HEMI_GROUND} />
@@ -229,6 +311,7 @@ export function CadbuildrViewer({
                 hidden={hidden}
                 xray={xray}
               />
+              <FitFromDirection direction={cameraPosition} />
             </Bounds>
           ) : (
             <MeshGroup
@@ -240,7 +323,10 @@ export function CadbuildrViewer({
             />
           ))}
         <OrbitControls makeDefault target={meshPosition} />
-        <CameraSync position={cameraPosition} target={meshPosition} />
+        {/* With autoFit, <Bounds> frames the model (FitFromDirection reads
+            cameraPosition as the view direction); an absolute re-aim here
+            would run after it and undo the fit. */}
+        {!autoFit && <CameraSync position={cameraPosition} target={meshPosition} />}
       </Canvas>
       {showTree && meshPayload?.partInstances?.length ? (
         <div
@@ -264,7 +350,7 @@ export function CadbuildrViewer({
         </div>
       ) : null}
       {showLoadingOverlay && (loading || status === "loading") ? (
-        <CadbuildrLoadingOverlay label={loadingLabel} />
+        <CadbuildrLoadingOverlay label={loadingLabel ?? (phase ? PHASE_LABELS[phase] : undefined)} />
       ) : null}
     </div>
   );
